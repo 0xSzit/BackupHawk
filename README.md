@@ -40,14 +40,26 @@ place while it runs.
      archives (`tar.gz`, `zip`, `rar`, `7z`, `tgz`, ...), database dumps
      (`sql`, `sqlite`, `mdb`, `db`, ...), configs (`env`, `yaml`, `ini`, `toml`, ...),
      and misc backup suffixes (`bak`, `old`, `orig`, `swp`, ...).
-   - By default this produces **~4,700 candidate URLs per domain**.
-2. **Probes them concurrently** over HTTP or HTTPS with a configurable worker pool.
-3. **Calibrates a soft-404 baseline** per host before fuzzing — many sites return
-   HTTP 200 with a generic "not found" page instead of a real 404, and BackupHawk
-   filters those out automatically instead of flooding you with false positives.
-4. **Flags anything interesting**: `200`/`206` (found), `3xx` (redirects, often
-   means the path exists), `401`/`403` (exists but access-controlled).
-5. **Verifies every 200/206 hit before trusting it.** A `200` isn't proof of
+   - plus a built-in list of **common exposed files and directories**, probed as-is:
+     `.git/HEAD`, `.git/config`, `.git/`, `.env` (and `.env.*` variants), `.svn/`,
+     `.DS_Store`, `.htpasswd`, `wp-config.php.bak`, `phpinfo.php`, `docker-compose.yml`,
+     `.aws/credentials`, `sftp-config.json`, Spring `actuator/*`, `backup/`, `db/`, and more.
+     Many are content-verified (e.g. `.git/HEAD` must start with `ref:`).
+   - By default this produces **~9,700 candidate URLs per scope** (~140 are the common
+     files; use `-common-only` for a fast pass).
+2. **Scans any path level, not just the root.** Pass a URL with a path
+   (`https://example.com/app/v2/`), add base paths with `-p` / `-paths-file`, and/or use
+   `-walk` to scan every parent level (`/`, `/app/`, `/app/v2/`). Each level is calibrated
+   separately.
+3. **Probes them concurrently** over HTTP or HTTPS with a configurable worker pool.
+4. **Calibrates a wildcard baseline** per host *and path level* before fuzzing — many
+   sites answer every unknown path with the same 200 "not found" page, a blanket 403, or
+   a catch-all redirect. Responses identical to that baseline (same status + size) are
+   dropped automatically instead of flooding you with false positives.
+5. **Flags anything interesting**: `200`/`206` (found), `3xx` (redirects, often means the
+   path exists), `401`/`403` (exists but access-controlled). Use `-mc` to show only the
+   codes you care about (`-mc 200`, `-mc 403`, `-mc 200,403`).
+6. **Verifies every 200/206 hit before trusting it.** A `200` isn't proof of
    anything — plenty of servers return `200` with an HTML error page or an
    empty placeholder for any path. For every 200/206, BackupHawk:
    - reads the response's `Content-Type` header and the first bytes of the body
@@ -64,8 +76,8 @@ place while it runs.
        `.bak`) and nothing looked like HTML, so it's plausible but unverified
    - Confirmed hits print in green, suspicious ones in yellow, so you can tell
      at a glance which hits are worth downloading and which are noise.
-6. **Renders a live dashboard** while it works, and writes every hit to an output
-   file if you ask it to.
+7. **Renders a live dashboard** while it works, and **always saves hits to a file**:
+   `-o name.txt` if you give one, otherwise `bh_out_<random>.txt` in the current directory.
 
 ---
 
@@ -79,8 +91,8 @@ place while it runs.
 ### Clone and build
 
 ```bash
-git clone https://github.com/ashrafabdelrazik/backuphawk.git
-cd backuphawk
+git clone https://github.com/0xSzit/BackupHawk.git
+cd BackupHawk
 go build -o backuphawk backuphawk.go
 ```
 
@@ -111,6 +123,35 @@ go run backuphawk.go -d example.com
 
 ```bash
 ./backuphawk -l domains.txt -o hits.txt
+```
+
+Entries can be plain domains or URLs with paths (`https://example.com/app/`).
+
+If `-o` is omitted, hits are saved to `bh_out_<random>.txt` (e.g. `bh_out_3fa91c2e.txt`); the name is shown on the dashboard and printed when the run finishes.
+
+### Scan a specific path level (and optionally all its parents)
+
+```
+./backuphawk -d https://example.com/app/v2/            # just /app/v2/
+./backuphawk -d https://example.com/app/v2/ -walk      # /, /app/, /app/v2/
+./backuphawk -d example.com -p /admin/,/backup/,/api/v1/
+./backuphawk -d example.com -paths-file bases.txt -walk
+```
+
+### Show only certain status codes
+
+```
+./backuphawk -d example.com -mc 200          # only 200s
+./backuphawk -d example.com -mc 403          # only 403s
+./backuphawk -d example.com -mc 200,403      # both
+./backuphawk -d example.com -mc 3xx,401      # classes work too
+```
+
+### Only the common files (.git, .env, ...) — fast
+
+```
+./backuphawk -d example.com -common-only -walk -mc 200,403
+./backuphawk -d example.com -no-common       # wordlist only, skip the common files
 ```
 
 ### Preview the generated wordlist without sending any requests
@@ -145,21 +186,27 @@ go run backuphawk.go -d example.com
 
 ### All flags
 
-| Flag           | Default   | Description                                                        |
-|----------------|-----------|----------------------------------------------------------------------|
-| `-d`           | —         | Single target domain (e.g. `example.com`)                          |
-| `-l`           | —         | File with one domain per line                                      |
-| `-o`           | —         | Write hits to this file (in addition to the dashboard/stdout)      |
-| `-c`           | `25`      | Concurrent requests per domain                                     |
-| `-scheme`      | `https`   | `http` or `https`                                                  |
-| `-method`      | `GET`     | `GET` or `HEAD`                                                    |
-| `-timeout`     | `8`       | Per-request timeout, in seconds                                    |
-| `-delay`       | `0`       | Delay between requests per worker, in ms (politeness / rate limit) |
-| `-insecure`    | `true`    | Skip TLS certificate verification                                  |
-| `-words-file`  | —         | Extra file of stem words to append to the generated wordlist       |
-| `-ext-file`    | —         | Extra file of extensions to append to the generated wordlist       |
-| `-dry-run`     | `false`   | Print the generated wordlist and exit — no requests sent           |
-| `-no-ui`       | `false`   | Disable the live dashboard, print plain hit lines instead          |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-d` | — | Single target: domain or URL, may include a path (`example.com/app/`) |
+| `-l` | — | File with one target per line (domains or URLs with paths) |
+| `-o` | `bh_out_<random>.txt` | File to write hits to (random name if omitted) |
+| `-p` | — | Extra base paths, comma separated (`/admin/,/backup/`) |
+| `-paths-file` | — | File with one base path per line |
+| `-walk` | `false` | Also scan every parent level of each base path |
+| `-mc` | `200,206,3xx,401,403` | Only show these status codes (`200`, `403`, `200,403`, `3xx`) |
+| `-no-common` | `false` | Skip the built-in common files list |
+| `-common-only` | `false` | Only probe the common files list, skip the domain wordlist |
+| `-c` | `25` | Concurrent requests per scope |
+| `-scheme` | `https` | `http` or `https` (used when the target has no scheme) |
+| `-method` | `GET` | `GET` or `HEAD` |
+| `-timeout` | `8` | Per-request timeout, in seconds |
+| `-delay` | `0` | Delay between requests per worker, in ms (politeness / rate limit) |
+| `-insecure` | `true` | Skip TLS certificate verification |
+| `-words-file` | — | Extra file of stem words to append to the generated wordlist |
+| `-ext-file` | — | Extra file of extensions to append to the generated wordlist |
+| `-dry-run` | `false` | Print the generated wordlist and exit — no requests sent |
+| `-no-ui` | `false` | Disable the live dashboard, print plain hit lines instead |
 
 ---
 
